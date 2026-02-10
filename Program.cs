@@ -8,9 +8,31 @@ using System.Device.Pwm;
 using System.Diagnostics;
 using System.Threading;
 using UnitsNet;
+using System.Collections;
 
 namespace AlfaiateBot
 {
+    public enum MotorState
+    {
+        Stopped,
+        Forward,
+        Backward,
+        AdjustingLeft,
+        TurningLeft,
+        TurningRight,
+        AdjustingRight,
+    }
+    public class Iteration
+    {
+        public MotorState MotorState { get; set; }
+        public double Distance { get; set; }
+        public bool IsDirectionCorrection { get; set; }
+
+        public bool IsOutcomeDecided { get; set; }
+    }
+
+    public delegate bool DecisionFunction(Iteration lastIteration);
+
     public class Program
     {
         // PINOUT
@@ -67,7 +89,7 @@ namespace AlfaiateBot
             using var motorA = DCMotor.Create(Motor1_SpeedPin, Motor1_DirectionPin, gpio, singleBiDirectionPin: false);
             using var motorB = DCMotor.Create(Motor2_SpeedPin, Motor2_DirectionPin, gpio, singleBiDirectionPin: false);
 
-            var dualMotor = new DualMotor(motorB, motorA, 1.0, 0.9);
+            var dualMotor = new DualMotor(motorB, motorA, 0.9, 0.9);
 
             Hcsr04 sonar = null;
             while (sonar == null)
@@ -91,18 +113,20 @@ namespace AlfaiateBot
             ///*using */Hcsr04 sonar = new(Gpio.IO04, Gpio.IO05);
 
             var lastLedToggle = DateTime.MinValue;
+            var history = new ArrayList();
+            Iteration lastIteration = null;
             while (true)
             {
-                if ((DateTime.UtcNow - lastLedToggle).TotalSeconds >= 1)
+                if ((DateTime.UtcNow - lastLedToggle).TotalSeconds >= 2)
                 {
                     lastLedToggle = DateTime.UtcNow;
                     ledPin.Toggle();
                 }
-                Length distance;
+                double distance;
                 try
                 {
-                    distance = sonar.Distance;
-                    Console.WriteLine($"Distance: {distance.Centimeters:F1} cm");
+                    distance = sonar.Distance.Centimeters;
+                    Console.WriteLine($"Distance: {distance:F1} cm");
                 }
                 catch (Exception e)
                 {
@@ -112,25 +136,124 @@ namespace AlfaiateBot
 
                     continue; // Skip the rest of the loop and try again
                 }
+                distance = distance == 0 ? int.MaxValue : distance;
+                var iteration = new Iteration
+                {
+                    Distance = distance == 0 ? int.MaxValue : distance
+                };
+                if (lastIteration != null && lastIteration.IsDirectionCorrection)
+                {
+                    var countCurrentDirection = 0;
+                    var countPreviousDirection = 0;
+                    int i;
+                    for (i = history.Count - 1; i >= 0; i--)
+                    {
+                        var item = (Iteration)history[i];
+                        if (item.MotorState == lastIteration.MotorState)
+                            countCurrentDirection++;
+                        else
+                            break;
+                    }
+                    var previousState = (Iteration)history[i];
+                    for (int j = i; j >= 0; j--)
+                    {
+                        var item = (Iteration)history[j];
+                        if (item.MotorState == previousState.MotorState)
+                            countPreviousDirection++;
+                        else
+                            break;
+                    }
+                    if (countPreviousDirection >= countCurrentDirection && distance < 40)
+                    {
+                        Console.WriteLine($"Correcting direction: Maintaining direction {ToLog(lastIteration.MotorState)} for at least {countPreviousDirection} iterations and distance is {distance:F1} cm, keeping the same direction.");
+                        iteration.IsDirectionCorrection = true;
+                        iteration.MotorState = lastIteration.MotorState;
+                        iteration.IsOutcomeDecided = true;
+                    }
+                }
+                else if (lastIteration != null && lastIteration.MotorState != MotorState.Forward)
+                {
+                    if (IsDistanceDecreasing(history, x => x.MotorState != lastIteration.MotorState))
+                    {
+                        iteration.MotorState = lastIteration.MotorState == MotorState.TurningLeft
+                            ? MotorState.TurningRight :
+                                lastIteration.MotorState == MotorState.TurningRight
+                                ? MotorState.TurningLeft :
+                                lastIteration.MotorState == MotorState.AdjustingLeft
+                                ? MotorState.AdjustingRight : MotorState.Backward;
 
-                if (distance.Centimeters == 0)
-                {
-                    dualMotor.MoveForward();
-                }
-                else if (distance.Centimeters < 20)
-                {
-                    dualMotor.TurnLeft(0.8);
-                }
-                else if (distance.Centimeters < 40)
-                {
-                    dualMotor.AdjustLeft(0.8);
-                }
-                else
-                {
-                    dualMotor.MoveForward();
+                        Console.WriteLine($"Was {ToLog(lastIteration.MotorState)} but distance is decreasing so making a correction to {ToLog(iteration.MotorState)}");
+
+                        iteration.IsDirectionCorrection = iteration.MotorState != MotorState.Backward;
+                        iteration.IsOutcomeDecided = true;
+                    }
+                    else if (distance < 40)
+                    {
+                        Console.WriteLine($"Was {ToLog(lastIteration.MotorState)}, distance is increasing but distance {distance:F1} is not yet safe keeping {ToLog(lastIteration.MotorState)}");
+
+                        iteration.MotorState = lastIteration.MotorState;
+                        iteration.IsDirectionCorrection = false;
+                        iteration.IsOutcomeDecided = true;
+                    }
                 }
 
-                Thread.Sleep(50);
+                if (!iteration.IsOutcomeDecided)
+                {
+                    if (distance < 20)
+                    {
+                        iteration.MotorState = MotorState.TurningLeft;
+                        Console.WriteLine($" Object at distance {distance:F1} {ToLog(iteration.MotorState)}");
+                    }
+                    else if (distance < 40)
+                    {
+                        iteration.MotorState = MotorState.AdjustingLeft;
+                        Console.WriteLine($" Object at distance {distance:F1} {ToLog(iteration.MotorState)}");
+                    }
+                    else
+                    {
+                        iteration.MotorState = MotorState.Forward;
+                        Console.WriteLine($"No object at sight distance: {distance:F1} going {ToLog(iteration.MotorState)}");
+                    }
+                }
+                Console.WriteLine($"Final actuator result with object at distance: {distance:F1} is {ToLog(iteration.MotorState)}");
+
+                switch (iteration.MotorState)
+                {
+                    case MotorState.Stopped:
+                        dualMotor.Stop();
+                        break;
+                    case MotorState.Forward:
+                        dualMotor.MoveForward();
+                        break;
+                    case MotorState.Backward:
+                        dualMotor.MoveBackward();
+                        break;
+                    case MotorState.AdjustingLeft:
+                        dualMotor.AdjustLeft();
+                        break;
+                    case MotorState.TurningLeft:
+                        dualMotor.TurnLeft();
+                        break;
+                    case MotorState.TurningRight:
+                        dualMotor.TurnRight();
+                        break;
+                    case MotorState.AdjustingRight:
+                        dualMotor.AdjustRight();
+                        break;
+                    default:
+                        break;
+                }
+
+                history.Add(iteration);
+                if (history.Count > 100)
+                {
+                    history.RemoveAt(0);
+                }
+
+                lastIteration = iteration;
+
+
+                Thread.Sleep(60);
 
                 //Console.WriteLine($"Forward half speed");
                 //// Velocidade para a frente (0..1)
@@ -213,5 +336,60 @@ namespace AlfaiateBot
             gpio.Write(Motor2_InA, PinValue.Low);
             gpio.Write(Motor2_InB, PinValue.High);
         }
+
+        public static bool IsDistanceIncreasing(IList history, DecisionFunction breakWhen)
+        {
+            for (int i = history.Count - 2; i >= 0; i--)
+            {
+                if (breakWhen((Iteration)history[i]))
+                    break;
+                // Use <= for "strictly increasing", < for "non-decreasing"
+                if (((Iteration)history[i]).Distance <= ((Iteration)history[i + 1]).Distance)
+                    return false;
+            }
+            return true;
+        }
+
+        public static bool IsDistanceDecreasing(IList history, DecisionFunction breakWhen)
+        {
+            if (history.Count < 2)
+                return false;
+                
+            for (int i = history.Count - 2; i >= 0; i--)
+            {
+                if (breakWhen((Iteration)history[i]))
+                    break;
+
+                // Para estar decrescendo, history[i] deve ser MAIOR que history[i+1]
+                // Se encontrarmos o contrário (menor ou igual), não está decrescendo
+                if (((Iteration)history[i]).Distance <= ((Iteration)history[i + 1]).Distance)
+                    return false;
+            }
+            return true;
+        }
+
+        public static string ToLog(MotorState state)
+        {
+            switch (state)
+            {
+                case MotorState.Stopped:
+                    return nameof(MotorState.Stopped);
+                case MotorState.Forward:
+                    return nameof(MotorState.Forward);
+                case MotorState.Backward:
+                    return nameof(MotorState.Backward);
+                case MotorState.AdjustingLeft:
+                    return nameof(MotorState.AdjustingLeft);
+                case MotorState.TurningLeft:
+                    return nameof(MotorState.TurningLeft);
+                case MotorState.TurningRight:
+                    return nameof(MotorState.TurningRight);
+                case MotorState.AdjustingRight:
+                    return nameof(MotorState.AdjustingRight);
+                default:
+                    return state.ToString();
+            }
+        }
+
     }
 }
